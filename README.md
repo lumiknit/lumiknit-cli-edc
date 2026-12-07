@@ -30,6 +30,7 @@ For more details, please read help message (Run command with `-h`).
 - `wtr`: Create and clear git worktrees beside the main worktree.
 - `lsel`: Stdin-only rg-like line filter (e.g. `lsel -i PATTERN -l 1..200 <FILE`). Lines → match/replace → sort → unique → byte cap.
 - `html-skim`: Filter stdin HTML into Markdown or cleaned HTML for LLM pipelines.
+- `cf`: Copy a text file from a relative clipboard path. Filename prefix matches require confirmation or `-y`. Non-interactive use requires `-y`. Prints the original clipboard text after a successful copy.
 
 ## Example of Combinations
 

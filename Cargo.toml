@@ -1,6 +1,6 @@
 [package]
 name = "lumiknit-cli-edc"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "My CLI junk/toy tools"
 readme = "README.md"
@@ -51,6 +51,10 @@ path = "src/wtr/main.rs"
 [[bin]]
 name = "lsel"
 path = "src/lsel/main.rs"
+
+[[bin]]
+name = "cf"
+path = "src/cf/main.rs"
 
 [profile.release]
 opt-level = "z"
