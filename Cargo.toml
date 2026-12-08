@@ -1,6 +1,6 @@
 [package]
 name = "lumiknit-cli-edc"
-version = "0.5.2"
+version = "0.5.4"
 edition = "2024"
 description = "My CLI junk/toy tools"
 readme = "README.md"
@@ -19,6 +19,7 @@ libc = "0.2.186"
 which = "8.0.2"
 html5ever = "0.40"
 markup5ever_rcdom = "0.40"
+ignore = "0.4"
 
 [[bin]]
 name = "html-skim"

@@ -1,6 +1,7 @@
 use regex::{NoExpand, Regex, RegexBuilder};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::rc::Rc;
 
 const HELP: &str = include_str!("help.txt");
 
@@ -20,6 +21,10 @@ struct Options {
     passthru: bool,
     stats: bool,
     line_numbers: bool,
+    all: bool,
+    no_ignore: bool,
+    hidden: bool,
+    paths: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -29,7 +34,7 @@ enum Case {
     Smart,
 }
 
-fn parse() -> Result<Option<Options>, String> {
+fn parse(all: bool) -> Result<Option<Options>, String> {
     let mut options = Options {
         ranges: Vec::new(),
         pattern: None,
@@ -46,8 +51,12 @@ fn parse() -> Result<Option<Options>, String> {
         passthru: false,
         stats: true,
         line_numbers: io::stdout().is_terminal(),
+        all,
+        no_ignore: false,
+        hidden: false,
+        paths: Vec::new(),
     };
-    let mut args = split_args(std::env::args_os().skip(1))?.into_iter();
+    let mut args = split_args(std::env::args_os().skip(1 + usize::from(all)))?.into_iter();
     let mut patterns: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
     let mut case = Case::Sensitive;
@@ -87,6 +96,8 @@ fn parse() -> Result<Option<Options>, String> {
             "-n" | "--line-number" => options.line_numbers = true,
             "-N" | "--no-line-number" => options.line_numbers = false,
             "--no-stats" => options.stats = false,
+            "--no-ignore" if all => options.no_ignore = true,
+            "-." | "--hidden" if all => options.hidden = true,
             _ => return Err(format!("unknown option {arg:?} (see --help)")),
         }
     }
@@ -97,7 +108,10 @@ fn parse() -> Result<Option<Options>, String> {
     if patterns.is_empty() {
         patterns.extend(positional.next());
     }
-    if let Some(extra) = positional.next() {
+    if all {
+        options.paths.extend(positional);
+        check_paths(&options.paths)?;
+    } else if let Some(extra) = positional.next() {
         return Err(format!(
             "unexpected argument {extra:?}: lsel reads stdin only (e.g. lsel PATTERN <FILE); use -e for more patterns"
         ));
@@ -220,7 +234,9 @@ struct Line {
 
 struct Output<W> {
     writer: W,
-    sorted: Option<Vec<Line>>,
+    sorted: Option<Vec<(Option<Rc<str>>, Line)>>,
+    prefix: Option<Rc<str>>,
+    emitted: bool,
     previous: Option<String>,
     uniq: bool,
     remaining: Option<usize>,
@@ -235,7 +251,7 @@ impl<W: Write> Output<W> {
     // Each record carries its original terminator until output.
     fn emit(&mut self, line: Line) -> io::Result<bool> {
         if let Some(sorted) = &mut self.sorted {
-            sorted.push(line);
+            sorted.push((self.prefix.clone(), line));
             return Ok(true);
         }
         self.pending_gap |= self.group_context
@@ -251,13 +267,27 @@ impl<W: Write> Output<W> {
         if std::mem::take(&mut self.pending_gap) && !self.write("--\n")? {
             return Ok(false);
         }
-        if self.line_numbers {
-            let separator = if line.context { '-' } else { ':' };
-            if !self.write(&format!("{}{separator}", line.number))? {
-                return Ok(false);
-            }
+        let separator = if line.context { '-' } else { ':' };
+        self.emitted = true;
+        if let Some(path) = self.prefix.clone()
+            && !self.write(&format!("{path}{separator}"))?
+        {
+            return Ok(false);
+        }
+        if self.line_numbers
+            && !self.write(&format!("{}{separator}", line.number))?
+        {
+            return Ok(false);
         }
         self.write(&line.text)
+    }
+
+    // Switches to the next file; context groups never span files.
+    fn begin_file(&mut self, path: Option<Rc<str>>) {
+        self.prefix = path;
+        self.last_number = None;
+        self.previous = None;
+        self.pending_gap = self.group_context && self.emitted;
     }
 
     fn write(&mut self, record: &str) -> io::Result<bool> {
@@ -278,10 +308,11 @@ impl<W: Write> Output<W> {
     fn finish(&mut self) -> io::Result<bool> {
         if let Some(mut records) = self.sorted.take() {
             records.sort_by(|a, b| {
-                split_line(&a.text).0.cmp(split_line(&b.text).0)
+                split_line(&a.1.text).0.cmp(split_line(&b.1.text).0)
             });
             let total = records.len();
-            for (index, mut record) in records.into_iter().enumerate() {
+            for (index, (path, mut record)) in records.into_iter().enumerate() {
+                self.prefix = path;
                 // An unterminated final input line can move into the middle.
                 if index + 1 < total && !record.text.ends_with('\n') {
                     record.text.push('\n');
@@ -378,7 +409,8 @@ impl Filter<'_> {
             if !line.context {
                 self.matches_left -= 1;
                 if let Some(replacement) = &options.replacement {
-                    let mut rewritten = expand_all(options, content, replacement);
+                    let mut rewritten =
+                        expand_all(options, content, replacement);
                     rewritten.push_str(ending);
                     line.text = rewritten;
                 }
@@ -695,18 +727,106 @@ fn select(
     Ok(true)
 }
 
-fn run(options: Options) -> io::Result<()> {
+// Searches one input with fresh per-input state; false means stop everything.
+fn search(
+    options: &Options,
+    input: impl BufRead,
+    output: &mut Output<impl Write>,
+    total: &mut Stats,
+) -> io::Result<bool> {
     let mut filter = Filter {
-        options: &options,
+        options,
         before: VecDeque::new(),
         after: 0,
         matches_left: options.max_matches.unwrap_or(usize::MAX),
         block: Vec::new(),
         stats: Stats::default(),
     };
+    let mut complete = select(options, input, &mut filter, output)?;
+    if complete {
+        complete = filter.finish_block(output)?;
+    }
+    total.read += filter.stats.read;
+    total.scanned += filter.stats.scanned;
+    total.matched += filter.stats.matched;
+    total.eof &= filter.stats.eof;
+    Ok(complete)
+}
+
+// Walks the paths (respecting ignore files unless --no-ignore).
+fn search_paths(
+    options: &Options,
+    output: &mut Output<impl Write>,
+    total: &mut Stats,
+) -> io::Result<bool> {
+    let default = options.paths.is_empty();
+    let paths = if default {
+        vec![".".to_owned()]
+    } else {
+        options.paths.clone()
+    };
+    for root in paths {
+        if root == "-" {
+            if !search(options, io::stdin().lock(), output, total)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        let walker = ignore::WalkBuilder::new(&root)
+            .hidden(!options.hidden)
+            .standard_filters(!options.no_ignore)
+            .hidden(!options.hidden)
+            .sort_by_file_path(|a, b| a.cmp(b))
+            .build();
+        for entry in walker {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!("lsel: {error}");
+                    continue;
+                }
+            };
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let shown = if default {
+                path.strip_prefix(".").unwrap_or(path)
+            } else {
+                path
+            };
+            let file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) => {
+                    eprintln!("lsel: {}: {error}", path.display());
+                    continue;
+                }
+            };
+            let mut reader = io::BufReader::new(file);
+            // Like rg, skip binary files (NUL in the first buffer).
+            match reader.fill_buf() {
+                Ok(head) if head.contains(&0) => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("lsel: {}: {error}", path.display());
+                    continue;
+                }
+            }
+            output.begin_file(Some(Rc::from(shown.to_string_lossy().as_ref())));
+            if !search(options, reader, output, total)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn run(options: Options) -> io::Result<()> {
     let mut output = Output {
         writer: io::stdout().lock(),
         sorted: options.sort.then(Vec::new),
+        prefix: None,
+        emitted: false,
         previous: None,
         uniq: options.uniq,
         remaining: options.limit,
@@ -716,11 +836,17 @@ fn run(options: Options) -> io::Result<()> {
         last_number: None,
         pending_gap: false,
     };
-    let mut complete =
-        select(&options, io::stdin().lock(), &mut filter, &mut output)?;
-    if complete {
-        complete = filter.finish_block(&mut output)?;
-    }
+    let mut total = Stats {
+        eof: true,
+        ..Stats::default()
+    };
+    let walk =
+        options.all && (!options.paths.is_empty() || io::stdin().is_terminal());
+    let complete = if walk {
+        search_paths(&options, &mut output, &mut total)?
+    } else {
+        search(&options, io::stdin().lock(), &mut output, &mut total)?
+    };
     let complete = complete && output.finish()?;
     output.writer.flush()?;
     if options.stats {
@@ -729,7 +855,7 @@ fn run(options: Options) -> io::Result<()> {
             scanned,
             matched,
             eof,
-        } = filter.stats;
+        } = total;
         let truncated = match (complete, output.clipped) {
             (true, _) => "false",
             (false, true) => "true",
@@ -743,15 +869,17 @@ fn run(options: Options) -> io::Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
-    let result = match parse() {
-        Ok(Some(_)) if io::stdin().is_terminal() => {
-            let end = HELP
+    let all = std::env::args_os().nth(1).is_some_and(|arg| arg == "-Q");
+    let help = HELP;
+    let result = match parse(all) {
+        Ok(Some(_)) if !all && io::stdin().is_terminal() => {
+            let end = help
                 .find("\n\n")
                 .expect("help summary ends with a blank line");
-            writeln!(io::stdout().lock(), "{}", &HELP[..end])
+            writeln!(io::stdout().lock(), "{}", &help[..end])
         }
         Ok(Some(options)) => run(options),
-        Ok(None) => io::stdout().lock().write_all(HELP.as_bytes()),
+        Ok(None) => io::stdout().lock().write_all(help.as_bytes()),
         Err(error) => {
             eprintln!("lsel: {error}");
             return std::process::ExitCode::from(2);
@@ -840,4 +968,20 @@ fn expand_all(options: &Options, text: &str, replacement: &str) -> String {
         pattern.replace_all(text, replacement)
     }
     .into_owned()
+}
+
+// lsel-all only searches inside the cwd (symlinks are resolved first).
+fn check_paths(paths: &[String]) -> Result<(), String> {
+    let cwd = std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .map_err(|error| format!("cannot resolve cwd: {error}"))?;
+    for path in paths.iter().filter(|path| *path != "-") {
+        let resolved = std::path::Path::new(path)
+            .canonicalize()
+            .map_err(|error| format!("{path}: {error}"))?;
+        if !resolved.starts_with(&cwd) {
+            return Err(format!("{path}: outside the current directory"));
+        }
+    }
+    Ok(())
 }

@@ -7,27 +7,71 @@ use arboard::Clipboard;
 
 const MAX_PATH_CHARS: usize = 4096;
 
-fn normalize(original: &str) -> io::Result<String> {
+struct NormalizedPath {
+    path: String,
+    formatting_removed: bool,
+}
+
+fn is_terminal_decoration(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2300..=0x23ff // Miscellaneous technical symbols used in terminal hints.
+        | 0x2500..=0x259f // Box drawing and block elements.
+    ) || matches!(ch, '•' | '…')
+}
+
+fn normalize(original: &str) -> io::Result<NormalizedPath> {
     let mut path = String::new();
-    for (index, ch) in original
-        .chars()
-        .filter(|ch| !matches!(ch, '\r' | '\n'))
-        .enumerate()
-    {
-        if index == MAX_PATH_CHARS {
-            return Err(io::Error::other("clipboard path too long"));
+    let mut path_chars = 0;
+    let mut formatting_removed = original.contains(['\r', '\n']);
+    let lines: Vec<_> = original.split(['\r', '\n']).collect();
+    let multiline = lines.len() > 1;
+    for line in lines {
+        let undecorated: String = line
+            .chars()
+            .filter(|&ch| {
+                let keep = !is_terminal_decoration(ch);
+                formatting_removed |= !keep;
+                keep
+            })
+            .collect();
+        let trimmed = undecorated.trim_matches(char::is_whitespace);
+        if trimmed.len() != undecorated.len() {
+            // Spaces at line boundaries commonly come from wrapped terminal output.
+            if multiline {
+                formatting_removed = true;
+            }
         }
-        path.push(ch);
+        for ch in trimmed.chars() {
+            if path_chars == MAX_PATH_CHARS {
+                return Err(io::Error::other("clipboard path too long"));
+            }
+            path_chars += 1;
+            path.push(ch);
+        }
     }
-    Ok(path)
+    Ok(NormalizedPath {
+        path,
+        formatting_removed,
+    })
 }
 
 fn resolve(base: &Path, input: &str) -> io::Result<(PathBuf, usize)> {
     let (parent, name) = input.rsplit_once('/').unwrap_or(("", input));
-    if name.is_empty() || input.starts_with('/') {
-        return Err(io::Error::other("expected a relative file path"));
+    if name.is_empty() {
+        return Err(io::Error::other("expected a file path"));
     }
-    let directory = base.join(parent);
+    let directory = if input.starts_with('/') {
+        let cwd = base.canonicalize()?;
+        let directory = Path::new(parent).canonicalize()?;
+        if !directory.starts_with(cwd) {
+            return Err(io::Error::other(
+                "absolute path is outside the current directory",
+            ));
+        }
+        directory
+    } else {
+        base.join(parent)
+    };
     let exact = directory.join(name);
     if exact.is_file() {
         return Ok((exact, input.len()));
@@ -53,9 +97,9 @@ fn resolve(base: &Path, input: &str) -> io::Result<(PathBuf, usize)> {
 
 fn confirm(
     original: &str,
-    normalized: &str,
-    start: usize,
+    input: &str,
     matched: usize,
+    formatting_removed: bool,
     yes: bool,
 ) -> io::Result<bool> {
     let stdin = io::stdin();
@@ -66,19 +110,20 @@ fn confirm(
         } else {
             ("", "", "")
         };
-    let end = start + matched;
     writeln!(stderr, "Clipboard input  {original:?}")?;
     writeln!(
         stderr,
         "Matched path     {green}{:?}{reset}",
-        &normalized[start..end]
+        &input[..matched]
     )?;
     writeln!(
         stderr,
-        "Discarded        {red}{:?} + {:?}{reset} (line breaks are skipped)",
-        &normalized[..start],
-        &normalized[end..]
+        "Discarded suffix {red}{:?}{reset}",
+        &input[matched..]
     )?;
+    if formatting_removed {
+        writeln!(stderr, "Terminal formatting was removed before matching.")?;
+    }
     if yes {
         return Ok(true);
     }
@@ -99,7 +144,7 @@ fn run(yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let mut clipboard = Clipboard::new()?;
     let original = clipboard.get_text()?;
     let normalized = normalize(&original)?;
-    let without_trailing_space = normalized.trim_end();
+    let without_trailing_space = normalized.path.trim_end();
     let input = without_trailing_space.trim_start_matches(|ch: char| {
         ch.is_whitespace() || matches!(ch, '\'' | '"' | '`')
     });
@@ -115,12 +160,12 @@ fn run(yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
             io::Error::other(format!("{path:?}: file is not text")).into()
         );
     }
-    if matched != input.len()
+    if (matched != input.len() || normalized.formatting_removed)
         && !confirm(
             &original,
-            &normalized,
-            without_trailing_space.len() - input.len(),
+            input,
             matched,
+            normalized.formatting_removed,
             yes,
         )?
     {

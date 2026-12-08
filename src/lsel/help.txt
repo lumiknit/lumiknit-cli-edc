@@ -2,6 +2,7 @@ Stdin-only rg-like line filter: lsel [OPTIONS] [PATTERN] <FILE
 As rg: -e PAT... -F -i -S -v -C N -r TEXT -o -m N -U -n/-N --passthru
 Extra: -l 1..5,12,-5.. (1-based, inclusive, negative=from end), --sort, --unique, -L BYTES, --no-stats
 Order: lines → match/replace → sort → unique → byte cap
+Extension: lsel -Q [OPTIONS] [PATTERN] [PATH...] searches files/cwd (rg-like; -Q first; --no-ignore, --hidden)
 
   -e, --regexp <pattern>...  Pattern; repeat to OR (use for patterns starting with -)
   -l, --lines <list>...      Select line ranges; repeat to add more
@@ -50,3 +51,15 @@ whether EOF was observed and whether the output limit truncated the result.
 EOF=false means the read count may represent only a prefix of stdin.
 Truncated is unknown when streaming stops exactly at the cap without
 checking for more output.
+
+Extension: lsel -Q [OPTIONS] [PATTERN] [PATH...]  (-Q must be the first argument)
+Searches files like rg. Without PATH it reads piped stdin, or walks the cwd
+when stdin is a terminal (pass "." to force the cwd; "-" means stdin).
+  --no-ignore    Do not respect .gitignore, .ignore, global ignores
+  -., --hidden   Search hidden files and directories (--no-ignore does not)
+PATH must be inside the cwd (symlinks are resolved first; others are rejected).
+Directories are walked recursively in path order; binary files (NUL in the
+first buffer) and symlinks inside the walk are skipped. Read-only: files are
+never modified. Matches print as path:[line:]text (path-[line-] for context).
+-l, -m and -C apply per file; --sort, --unique, -L and the stderr stats apply
+to the whole output.
